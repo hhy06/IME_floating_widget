@@ -1,0 +1,49 @@
+根据你提供的代码和豆包输入法的行为，当前脚本的 `get_ime_status()` 函数确实存在一个盲区。你使用的 `IME_CMODE_NATIVE` 位判断，在标准的微软拼音或搜狗输入法上工作良好，但**豆包输入法（以及部分基于 TSF 框架的第三方输入法）在 Ctrl+Space 切换到英文模式时，可能不会像传统 IMM32 输入法那样清除 `IME_CMODE_NATIVE` 位**，或者其状态上报机制与 IMM32 不完全兼容。
+
+### 为什么现有检测会失效
+
+你的代码逻辑是：
+```python
+if not opened or not (conv & IME_CMODE_NATIVE):
+    return 'cn_en'  # 英文模式
+return 'cn'         # 中文模式
+```
+这段逻辑依赖 `ImmGetOpenStatus` 和 `ImmGetConversionStatus` 能准确反映豆包输入法的内部状态。然而，豆包输入法本质上是一个 **TSF（Text Services Framework）** 输入法。虽然 Windows 为兼容性保留了 IMM32 接口，但 TSF 输入法的“开/关”状态和“转换模式”可能并不总是通过传统的 `HIMC` 上下文暴露出来。当豆包处于“中文输入法-英文模式”时，`ImmGetConversionStatus` 返回的 `conv` 值可能仍然包含 `IME_CMODE_NATIVE` 位，或者 `opened` 状态没有翻转，导致脚本误判为粉色（中文模式）。
+
+### 针对豆包输入法的检测建议
+
+要准确区分豆包输入法的“中文模式”和“英文模式”，建议在 `get_ime_status()` 中增加一层针对 TSF 的探测，或者调整对 `conv` 值的判断逻辑。
+
+#### 方案一：尝试通过 TSF 接口读取（更可靠，但实现复杂）
+
+TSF 输入法的开关状态存储在 `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` 这个 Compartment 中。你可以通过 COM 调用 TSF 接口来查询。但这需要引入 `comtypes` 或 `ctypes` 调用 `msctf.dll`，代码量较大。如果你的脚本允许增加依赖，这是最根本的解决办法。
+
+#### 方案二：调整 IMM32 的位判断逻辑（快速尝试）
+
+部分输入法在英文模式下，`conv` 值可能表现为 `IME_CMODE_ALPHANUMERIC`（值为 0）或者 `IME_CMODE_NATIVE` 位被清除。你可以先尝试放宽或修改判断条件，看看豆包实际返回的 `conv` 值是什么。
+
+你可以在脚本运行时，临时打印出 `conv` 的值：
+```python
+print(f"opened={opened}, conv={conv:#06x}, has_ime={has_ime}")
+```
+然后分别切换到豆包的中文模式和英文模式，观察 `conv` 的十六进制值。
+
+**如果豆包在英文模式下 `conv` 仍然包含 `IME_CMODE_NATIVE`**，那么仅靠这个位无法区分。此时可以尝试结合 `IME_CMODE_ALPHANUMERIC` 或其他位来判断。例如，某些输入法在英文模式下可能会设置 `IME_CMODE_ALPHANUMERIC`（虽然它通常与 `NATIVE` 互斥）。
+
+#### 方案三：利用 `opened` 状态的细微差异
+
+有些 TSF 输入法在切换内部中英文时，`ImmGetOpenStatus` 返回的 `opened` 状态可能保持不变（始终为 True），但 `conv` 值会变化。如果你的打印结果显示 `opened` 始终为 True，那么判断逻辑必须完全依赖 `conv`。
+
+**针对你代码的修改建议：**
+
+如果打印发现豆包英文模式下 `conv` 的值是 `0`（即 `IME_CMODE_ALPHANUMERIC`），那么你现有的代码 `not (conv & IME_CMODE_NATIVE)` 应该能正确返回 `'cn_en'`。如果它没有，说明 `has_ime` 为 False，代码走到了 `HKL` 回退分支。你可以检查一下 `_get_imm_state` 是否成功获取到了 `HIMC`。对于豆包，可能需要像你的代码里已经做的那样，回退到 `hwndFocus` 去尝试获取上下文。
+
+如果豆包英文模式下 `conv` 依然包含 `IME_CMODE_NATIVE`，一个**可能的**临时补丁是：**检测输入法进程名**。通过 `GetWindowThreadProcessId` 获取前台窗口的进程 ID，再用 `psutil` 检查该进程是否是豆包输入法（`DoubaoIME` 或类似名称）。如果是豆包，并且 `conv & IME_CMODE_NATIVE` 为真，但你又需要区分中英文，这就陷入了死胡同，因为 IMM32 没有给你额外的信号。
+
+**总结一下行动步骤：**
+
+1.  **先诊断**：在 `get_ime_status()` 里加一行 `print`，把 `has_ime`, `opened`, `conv` 的值打印出来。
+2.  **切换测试**：在豆包输入法下，分别切到中文和英文模式，看 `conv` 的二进制位有什么变化。
+3.  **根据结果调整**：如果 `conv` 能区分，就改判断条件；如果 `conv` 无法区分，那么在不引入 TSF COM 调用的情况下，你的脚本可能无法可靠地检测豆包输入法的内部英文模式。
+
+由于豆包输入法是 TSF 架构，长期来看，要获得最准确的状态，还是需要走 TSF 的 `GUID_COMPARTMENT_KEYBOARD_OPENCLOSE` 通道。如果只是临时用，可以先用打印诊断法看看 IMM32 是否漏出了可用的信号。
